@@ -1,0 +1,96 @@
+name: KIRIUM native Windows build and Defender scan
+
+on:
+  push:
+    branches:
+      - diagnosis/windows-native-v009
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: app
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Install pinned dependencies
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version --verbose
+          node --version
+
+      - name: Lint interface source
+        run: npm run lint
+
+      - name: Build with Windows MSVC
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle -- --locked
+
+      - name: Check Microsoft Defender availability
+        run: |
+          $status = Get-MpComputerStatus
+          $status | Select-Object AMServiceEnabled, AntivirusEnabled, AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+          if (-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled -or -not $status.AntivirusSignatureVersion) {
+            throw 'Microsoft Defender is unavailable. The executable has not been scanned.'
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "Microsoft Defender definitions: $($status.AntivirusSignatureVersion) ($($status.AntivirusSignatureLastUpdated.ToString('o')))."
+
+      - name: Scan the executable, WebView2 loader if present, and ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binaryDir = Join-Path (Get-Location) 'src-tauri/target/x86_64-pc-windows-msvc/release'
+          $exe = Join-Path $binaryDir 'kirium.exe'
+          $loader = Join-Path $binaryDir 'WebView2Loader.dll'
+          $files = @($exe)
+          if (Test-Path -LiteralPath $loader -PathType Leaf) { $files += $loader }
+
+          $scratch = Join-Path $env:RUNNER_TEMP 'kirium-native-defender-check'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $archive = Join-Path $scratch 'KIRIUM-v0.0.9-windows-x64.zip'
+          Compress-Archive -LiteralPath $files -DestinationPath $archive
+          $files += $archive
+
+          foreach ($file in $files) {
+            $name = Split-Path -Leaf $file
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            $scanStart = Get-Date
+            try {
+              Start-MpScan -ScanType CustomScan -ScanPath $file
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "$name disappeared during scanning."
+              }
+            } finally {
+              $events = Get-WinEvent -FilterHashtable @{
+                LogName = 'Microsoft-Windows-Windows Defender/Operational'
+                Id = 1116, 1117
+                StartTime = $scanStart
+              } -ErrorAction SilentlyContinue
+              $detections = @($events | Where-Object { $_.Message -like "*$name*" })
+              if ($detections.Count -gt 0) {
+                $detections | Select-Object TimeCreated, Id, Message | Format-List
+                throw "Microsoft Defender reported a detection for $name."
+              }
+            }
+
+            $line = "Custom scan completed for $name with no matching detection. SHA-256: $hash"
+            Write-Output $line
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- $line"
+          }
