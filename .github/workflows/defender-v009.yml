@@ -1,0 +1,52 @@
+name: Defender scan of archived KIRIUM package
+
+on:
+  push:
+    branches:
+      - diagnosis/defender-v009
+
+permissions: {}
+
+jobs:
+  scan:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - name: Scan the original ZIP without executing its contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = Get-MpComputerStatus
+          $status | Select-Object AMServiceEnabled, AntivirusEnabled, AMRunningMode, AntivirusSignatureVersion, AntivirusSignatureLastUpdated | Format-List
+          if (-not $status.AMServiceEnabled -or -not $status.AntivirusEnabled -or -not $status.AntivirusSignatureVersion) {
+            throw 'Microsoft Defender is unavailable on this runner. No scan was performed.'
+          }
+
+          $scratch = Join-Path $env:RUNNER_TEMP 'kirium-v009-scan'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $package = Join-Path $scratch 'KIRIUM-v0.0.9-windows-x64.zip'
+          $expected = '74b4f1d309411defd0d04b60c5cb12bce67f52fde684558141e6af436d7eae85'
+          $start = Get-Date
+          try {
+            Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/qweqwe240707-ui/KIRIUM/v0.0.9/downloads/KIRIUM-v0.0.9-windows-x64.zip' -OutFile $package
+            $actual = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+            if ($actual -ne $expected) {
+              throw "Original ZIP checksum mismatch: $actual"
+            }
+            Start-MpScan -ScanType CustomScan -ScanPath $package
+            if (-not (Test-Path -LiteralPath $package)) {
+              throw 'The downloaded ZIP disappeared during scanning.'
+            }
+          } finally {
+            $events = Get-WinEvent -FilterHashtable @{
+              LogName = 'Microsoft-Windows-Windows Defender/Operational'
+              Id = 1116, 1117
+              StartTime = $start
+            } -ErrorAction SilentlyContinue
+            $detections = @($events | Where-Object { $_.Message -like '*KIRIUM-v0.0.9-windows-x64.zip*' })
+            if ($detections.Count -gt 0) {
+              $detections | Select-Object TimeCreated, Id, Message | Format-List
+              throw 'Microsoft Defender reported a detection for the original ZIP.'
+            }
+          }
+          Write-Host 'The original ZIP remained present after the custom scan. No matching detection was reported by this runner.'
