@@ -12,7 +12,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
-      - name: Scan the original ZIP without executing its contents
+      - name: Scan the original EXE and loader separately without executing them
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -33,9 +33,18 @@ jobs:
             if ($actual -ne $expected) {
               throw "Original ZIP checksum mismatch: $actual"
             }
-            Start-MpScan -ScanType CustomScan -ScanPath $package
-            if (-not (Test-Path -LiteralPath $package)) {
-              throw 'The downloaded ZIP disappeared during scanning.'
+            Expand-Archive -LiteralPath $package -DestinationPath $scratch
+            foreach ($name in @('kirium.exe', 'WebView2Loader.dll')) {
+              $file = Join-Path (Join-Path $scratch 'KIRIUM-v0.0.9') $name
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "$name was unavailable after extraction."
+              }
+              $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+              Start-MpScan -ScanType CustomScan -ScanPath $file
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+                throw "$name disappeared during scanning."
+              }
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Defender custom scan completed for $name. SHA-256: $hash"
             }
           } finally {
             $events = Get-WinEvent -FilterHashtable @{
@@ -43,10 +52,10 @@ jobs:
               Id = 1116, 1117
               StartTime = $start
             } -ErrorAction SilentlyContinue
-            $detections = @($events | Where-Object { $_.Message -like '*KIRIUM-v0.0.9-windows-x64.zip*' })
+            $detections = @($events | Where-Object { $_.Message -like '*kirium-v009-scan*' })
             if ($detections.Count -gt 0) {
               $detections | Select-Object TimeCreated, Id, Message | Format-List
-              throw 'Microsoft Defender reported a detection for the original ZIP.'
+              throw 'Microsoft Defender reported a detection in the original package.'
             }
           }
-          Write-Host 'The original ZIP remained present after the custom scan. No matching detection was reported by this runner.'
+          Write-Host 'No matching detection for the extracted files was reported by this runner.'
